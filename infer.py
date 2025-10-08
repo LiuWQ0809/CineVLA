@@ -25,6 +25,7 @@ from core.utils import monkey_patch_transformers
 from core.utils import camera_to_token, camera_to_token_single, token_to_camera, quaternion_to_matrix, matrix_to_quaternion, quaternion_slerp, sample_from_two_pose, sample_from_dense_cameras
 from extrinsic2pyramid.util.camera_pose_visualizer import CameraPoseVisualizer
 import matplotlib.pyplot as plt
+from scipy.spatial.transform import Rotation as R
 
 monkey_patch_transformers()
 
@@ -103,6 +104,47 @@ def draw_json(c2ws, vis_path):
     final_image.save(vis_path)
 
     print(f"Combined image saved at {vis_path}")
+
+
+def save_tum_format(camera_pose, tum_path):
+    """
+    Save camera trajectory in TUM format
+    TUM format: tx ty tz qx qy qz qw (without timestamp)
+    """
+    # Ensure the directory exists
+    os.makedirs(os.path.dirname(tum_path), exist_ok=True)
+    
+    traj_tensor = camera_pose[:,:,:12]
+    camera_list = []
+    
+    # Generate 120 frames trajectory
+    for i in range(120):
+        t = torch.full((1, 1), fill_value=i/120)
+        camera = sample_from_dense_cameras(traj_tensor, t)
+        camera_list.append(camera[0])
+    
+    camera_tensor = torch.cat(camera_list, dim=0)
+    camera_numpy = camera_tensor.clone().cpu().numpy()
+    
+    with open(tum_path, 'w') as f:
+        for idx, row in enumerate(camera_numpy):
+            # Extract rotation and translation from the 3x4 matrix
+            RT = row.reshape(3, 4)
+            R_matrix = RT[:3, :3]  # 3x3 rotation matrix
+            t_vector = RT[:3, 3]   # 3x1 translation vector
+            
+            # Convert rotation matrix to quaternion (w, x, y, z)
+            r = R.from_matrix(R_matrix)
+            quat = r.as_quat()  # Returns [x, y, z, w]
+            
+            # TUM format without timestamp: tx ty tz qx qy qz qw
+            tx, ty, tz = t_vector
+            qx, qy, qz, qw = quat
+            
+            # Write in TUM format: tx ty tz qx qy qz qw
+            f.write(f"{tx:.6f} {ty:.6f} {tz:.6f} {qx:.6f} {qy:.6f} {qz:.6f} {qw:.6f}\n")
+    
+    print(f"TUM trajectory saved at {tum_path}")
 
 
 def process_data(opt, output_dir, name, image_path, text_path=None, depth_path=None):
@@ -256,20 +298,42 @@ def process_data(opt, output_dir, name, image_path, text_path=None, depth_path=N
         c2ws = np.array([np.vstack((matrix, row_to_add)) for matrix in c2ws])
         
         def pose_normalize(camera_pose, pred_pose_path):
+            import time
+            from scipy.spatial.transform import Rotation as R
+            
             camera_pose = camera_pose
             transforms_path = pred_pose_path
 
             f_x, f_y, c_x, c_y, w, h = camera_pose[0][0][-6:].tolist()
-            # Create a dictionary of intrinsic parameters
-            transforms_dict = {
-                "w": w,
-                "h": h,
-                "fl_x": f_x,  # Focal length in x direction
-                "fl_y": f_y,  # Focal length in y direction
-                "cx": c_x,    # Principal point in x
-                "cy": c_y,     # Principal point in y
-                'frames': []
+            
+            # Create trajectory dictionary following the sample format
+            trajectory_dict = {
+                "style": "",  # Empty as requested
+                "text_prompt": "Generated camera trajectory",
+                "num_poses": 120,
+                "poses": [],
+                "intrinsics": {
+                    "width": float(w),
+                    "height": float(h),
+                    "fx": float(f_x),
+                    "fy": float(f_y),
+                    "cx": float(c_x),
+                    "cy": float(c_y)
+                },
+                "constraints": {
+                    "max_radius": 0.5,
+                    "hemisphere_forward": True,
+                    "center_position": [0, 0, 0]
+                },
+                "generation_info": {
+                    "model_mode": "directorial",
+                    "pose_length": 120,
+                    "scale_value": float(scale_value),
+                    "generation_time": time.strftime("%Y-%m-%dT%H:%M:%S") + f".{int(time.time() * 1000000) % 1000000:06d}"
+                },
+                "trajectory_id": int(time.time() * 1000) % 10000
             }
+            
             traj_tensor = camera_pose[:,:,:12]
             camera_list = []
             for i in range(120):
@@ -278,18 +342,32 @@ def process_data(opt, output_dir, name, image_path, text_path=None, depth_path=N
                 camera_list.append(camera[0])
             camera_tensor = torch.cat(camera_list, dim=0)  # Concatenate along the batch dimension (dim=0)
             camera_numpy = camera_tensor.clone().cpu().numpy()
+            
             for idx, row in enumerate(camera_numpy):
                 RT = row.reshape(3, 4)
+                R_matrix = RT[:3, :3]  # 3x3 rotation matrix
+                t_vector = RT[:3, 3]   # 3x1 translation vector
+                
+                # Create 4x4 transform matrix
                 transform_matrix = np.vstack([RT, [0, 0, 0, 1]])
-                transform_matrix_list = transform_matrix.tolist()
+                
+                # Convert rotation matrix to quaternion (w, x, y, z)
+                r = R.from_matrix(R_matrix)
+                quat = r.as_quat()  # Returns [x, y, z, w]
+                quat_wxyz = [quat[3], quat[0], quat[1], quat[2]]  # Reorder to [w, x, y, z]
+                
                 frame_data = {
-                    "transform_matrix": transform_matrix_list,
-                    "monst3r_im_id": idx + 1  # Assuming colmap_im_id is an index starting from 1
+                    "frame": idx,
+                    "transform_matrix": transform_matrix.tolist(),
+                    "position": t_vector.tolist(),
+                    "rotation_matrix": R_matrix.tolist(),
+                    "quaternion": quat_wxyz,
+                    "is_valid": True
                 }
-                transforms_dict['frames'].append(frame_data)
+                trajectory_dict['poses'].append(frame_data)
 
             with open(transforms_path, 'w') as f:
-                json.dump(transforms_dict, f, indent=4)
+                json.dump(trajectory_dict, f, indent=2)
                 
         def save_results(output_dir, name, camera_pose):
             gt_caption_path = image_path.replace("_rgb.png", "_caption.json")
@@ -303,6 +381,10 @@ def process_data(opt, output_dir, name, image_path, text_path=None, depth_path=N
             
             pred_pose_path = os.path.join(output_dir, f"{name}_transforms_pred.json")
             pose_normalize(camera_pose, pred_pose_path)
+            
+            # Save TUM format trajectory
+            tum_path = os.path.join(output_dir, f"{name}_trajectory.txt")
+            save_tum_format(camera_pose, tum_path)
         
         draw_json(c2ws, os.path.join(output_dir, f"{name}_traj.png"))
         gt_traj_path = image_path.replace("_rgb.png", "_traj_cleaning.png")
