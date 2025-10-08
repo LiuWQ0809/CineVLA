@@ -23,7 +23,7 @@ checkpoints
 DataDoP
 outputs
 workspace
-*.sh
+# *.sh
 evaluate/CLaTr/CLaTr_checkpoints
 evaluate/CLaTr/output
 evaluate/CLaTr/results

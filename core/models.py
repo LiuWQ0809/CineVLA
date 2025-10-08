@@ -15,8 +15,6 @@ from transformers import CLIPTokenizer, CLIPTextModel, CLIPVisionModel, CLIPImag
 import kiui
 from core.options import Options
 from diffusers import StableDiffusionPipeline, DDIMScheduler
-from accelerate import Accelerator
-accelerator = Accelerator()
 
 class LMM(nn.Module):
     def __init__(self, opt: Options):
@@ -57,38 +55,6 @@ class LMM(nn.Module):
             self.proj_cond_image = nn.Linear(1280, opt.hidden_dim)
             self.norm_cond = nn.LayerNorm(opt.hidden_dim)
         
-        elif opt.cond_mode == 'image+depth':
-            self.normalize_image = partial(TF.normalize, mean=(0.48145466, 0.4578275, 0.40821073), std=(0.26862954, 0.26130258, 0.27577711)) # ref: https://huggingface.co/laion/CLIP-ViT-H-14-laion2B-s32B-b79K/blob/main/preprocessor_config.json#L6
-            self.image_encoder = CLIPVisionModel.from_pretrained('laion/CLIP-ViT-H-14-laion2B-s32B-b79K')
-            self.depth_encoder = CLIPVisionModel.from_pretrained('laion/CLIP-ViT-H-14-laion2B-s32B-b79K')
-            if opt.freeze_encoder:
-                self.image_encoder = self.image_encoder.eval().half()
-                self.image_encoder.requires_grad_(False)
-                self.depth_encoder = self.depth_encoder.eval().half()
-                self.depth_encoder.requires_grad_(False)
-            self.proj_cond_image = nn.Linear(1280, opt.hidden_dim)
-            self.proj_cond_depth = nn.Linear(1280, opt.hidden_dim)
-            self.norm_cond = nn.LayerNorm(opt.hidden_dim)
-            
-        elif opt.cond_mode == 'depth+image+text':
-            pipe = StableDiffusionPipeline.from_pretrained('stabilityai/stable-diffusion-2-1-base')
-            self.tokenizer = pipe.tokenizer
-            self.text_encoder = pipe.text_encoder
-            self.normalize_image = partial(TF.normalize, mean=(0.48145466, 0.4578275, 0.40821073), std=(0.26862954, 0.26130258, 0.27577711)) # ref: https://huggingface.co/laion/CLIP-ViT-H-14-laion2B-s32B-b79K/blob/main/preprocessor_config.json#L6
-            self.image_encoder = CLIPVisionModel.from_pretrained('laion/CLIP-ViT-H-14-laion2B-s32B-b79K')
-            self.depth_encoder = CLIPVisionModel.from_pretrained('laion/CLIP-ViT-H-14-laion2B-s32B-b79K')
-            if opt.freeze_encoder:
-                self.text_encoder = self.text_encoder.eval().half()
-                self.text_encoder.requires_grad_(False)
-                self.image_encoder = self.image_encoder.eval().half()
-                self.image_encoder.requires_grad_(False)
-                self.depth_encoder = self.depth_encoder.eval().half()
-                self.depth_encoder.requires_grad_(False)
-            self.proj_cond_text = nn.Linear(1024, opt.hidden_dim)
-            self.proj_cond_image = nn.Linear(1280, opt.hidden_dim)
-            self.proj_cond_depth = nn.Linear(1280, opt.hidden_dim)
-            self.norm_cond = nn.LayerNorm(opt.hidden_dim)
-            
         else:
             raise ValueError(f'Unknown cond_mode: {opt.cond_mode}')
 
@@ -125,7 +91,10 @@ class LMM(nn.Module):
                         max_length=self.tokenizer.model_max_length,
                         return_tensors="pt",
                     ).to(device=self.text_encoder.device)
-                cond_embeds = self.text_encoder(**inputs).last_hidden_state # [B, 77, 768]
+                cond_embeds = self.text_encoder(**inputs).last_hidden_state # [B, 77, 768/1024]
+            # 转换到与投影层相同的dtype
+            target_dtype = next(self.proj_cond.parameters()).dtype
+            cond_embeds = cond_embeds.to(dtype=target_dtype)
             cond_embeds = self.norm_cond(self.proj_cond(cond_embeds))
         elif self.opt.cond_mode == 'image':
             with grad_ctx():
@@ -142,6 +111,9 @@ class LMM(nn.Module):
                 image_pil = Image.fromarray(image)
                 image_pil.save("test.png")
                 cond_embeds = self.image_encoder(images_clip).last_hidden_state # [B, 257, 1280]
+            # 转换到与投影层相同的dtype
+            target_dtype = next(self.proj_cond.parameters()).dtype
+            cond_embeds = cond_embeds.to(dtype=target_dtype)
             cond_embeds = self.norm_cond(self.proj_cond(cond_embeds))
         elif self.opt.cond_mode == 'image+text':
             texts, rgb_images = conds
@@ -154,66 +126,22 @@ class LMM(nn.Module):
                         max_length=self.tokenizer.model_max_length,
                         return_tensors="pt",
                     ).to(device=self.text_encoder.device)
-                cond_embeds_text = self.text_encoder(**inputs).last_hidden_state # [B, 77, 768]
+                cond_embeds_text = self.text_encoder(**inputs).last_hidden_state # [B, 77, 768/1024]
                 
                 images_clip = self.normalize_image(rgb_images)
                 images_clip = F.interpolate(images_clip, (224, 224), mode='bilinear', align_corners=False)
                 images_clip = images_clip.to(device=self.image_encoder.device)
                 cond_embeds_image = self.image_encoder(images_clip).last_hidden_state # [B, 257, 1280]
+            
+            # 转换到与投影层相同的dtype
+            target_dtype = next(self.proj_cond_text.parameters()).dtype
+            cond_embeds_text = cond_embeds_text.to(dtype=target_dtype)
+            cond_embeds_image = cond_embeds_image.to(dtype=target_dtype)
             
             cond_embeds_text = self.proj_cond_text(cond_embeds_text)
             cond_embeds_image = self.proj_cond_image(cond_embeds_image)
                 
             cond_embeds = torch.cat((cond_embeds_text, cond_embeds_image), dim=1)
-            cond_embeds = self.norm_cond(cond_embeds)
-                            
-        elif self.opt.cond_mode == 'image+depth':
-            depths, rgb_images = conds
-            with grad_ctx():
-                images_clip = self.normalize_image(rgb_images)
-                images_clip = F.interpolate(images_clip, (224, 224), mode='bilinear', align_corners=False)
-                images_clip = images_clip.to(device=self.image_encoder.device)
-                cond_embeds_image = self.image_encoder(images_clip).last_hidden_state # [B, 257, 1280]
-                
-                depth_clip = F.interpolate(depths, (224, 224), mode='bilinear', align_corners=False)
-                depth_clip = depth_clip.repeat(1, 3, 1, 1)  # [B, 1, H, W] -> [B, 3, H, W]
-                depth_clip = depth_clip.to(device=self.depth_encoder.device)
-                cond_embeds_depth = self.depth_encoder(depth_clip).last_hidden_state # [B, 257, 1280]
-            
-            cond_embeds_image = self.proj_cond_image(cond_embeds_image)
-            cond_embeds_depth = self.proj_cond_depth(cond_embeds_depth)
-                
-            cond_embeds = torch.cat((cond_embeds_image, cond_embeds_depth), dim=1)
-            cond_embeds = self.norm_cond(cond_embeds)
-            
-        elif self.opt.cond_mode == 'depth+image+text':
-            texts, rgb_images, depths = conds
-            with grad_ctx():
-                if isinstance(texts, list):  # 如果是文本列表
-                    inputs = self.tokenizer(
-                        texts,
-                        padding="max_length",
-                        truncation_strategy='longest_first',
-                        max_length=self.tokenizer.model_max_length,
-                        return_tensors="pt",
-                    ).to(device=self.text_encoder.device)
-                cond_embeds_text = self.text_encoder(**inputs).last_hidden_state # [B, 77, 768]
-                
-                images_clip = self.normalize_image(rgb_images)
-                images_clip = F.interpolate(images_clip, (224, 224), mode='bilinear', align_corners=False)
-                images_clip = images_clip.to(device=self.image_encoder.device)
-                cond_embeds_image = self.image_encoder(images_clip).last_hidden_state # [B, 257, 1280]
-                
-                depth_clip = F.interpolate(depths, (224, 224), mode='bilinear', align_corners=False)
-                depth_clip = depth_clip.repeat(1, 3, 1, 1)  # [B, 1, H, W] -> [B, 3, H, W]
-                depth_clip = depth_clip.to(device=self.depth_encoder.device)
-                cond_embeds_depth = self.depth_encoder(depth_clip).last_hidden_state # [B, 257, 1280]
-            
-            cond_embeds_text = self.proj_cond_text(cond_embeds_text)
-            cond_embeds_image = self.proj_cond_image(cond_embeds_image)
-            cond_embeds_depth = self.proj_cond_depth(cond_embeds_depth)
-                
-            cond_embeds = torch.cat((cond_embeds_text, cond_embeds_image, cond_embeds_depth), dim=1)
             cond_embeds = self.norm_cond(cond_embeds)
                         
         elif self.opt.cond_mode == 'none': # will ignore conds
@@ -228,7 +156,6 @@ class LMM(nn.Module):
         results = {}
 
         rgb_images = data['rgb'] # [batch_size, 3, height, width]
-        depths = data['depth'] # [batch_size, 3, height, width]
         texts = data['text'] # [batch_size, max_text_length]
         tokens = data['tokens'] # tokens [B, 1+M+1], long
         labels = data['labels'] # labels [B, C+1+M+1], long
@@ -242,11 +169,7 @@ class LMM(nn.Module):
         elif self.opt.cond_mode == 'image':
             conds = rgb_images
         elif self.opt.cond_mode == 'image+text':
-            conds = [texts, rgb_images]
-        elif self.opt.cond_mode == 'image+depth':
-            conds = [depths, rgb_images]
-        elif self.opt.cond_mode == 'depth+image+text':
-            conds = [texts, rgb_images, depths]  
+            conds = [texts, rgb_images]  
 
         # encode conds
         results_cond = self.encode_cond(conds) # [B, N, C]
@@ -294,10 +217,6 @@ class LMM(nn.Module):
                 B = conds.shape[0]
             elif self.opt.cond_mode == 'image+text':
                 B = conds[1].shape[0]
-            elif self.opt.cond_mode == 'image+depth':
-                B = conds[1].shape[0]
-            elif self.opt.cond_mode == 'depth+image+text':
-                B = conds[1].shape[0]
             assert B == 1, 'Batch size must be 1 for generation.'
 
             # encode input_embeds (only COND)
@@ -309,12 +228,19 @@ class LMM(nn.Module):
             if resume_ids is not None:
                 input_ids = torch.cat((input_ids, resume_ids), dim=1)
 
+            # Debug
+            print(f"[DEBUG] input_ids shape: {input_ids.shape}")
+            print(f"[DEBUG] cond_embeds shape: {cond_embeds.shape if cond_embeds is not None else None}")
+            
             tokens_embeds = self.mesh_decoder.model.embd(input_ids) # [B, 1, C]
+            print(f"[DEBUG] tokens_embeds shape: {tokens_embeds.shape}")
 
             if cond_embeds is not None:
                 inputs_embeds = torch.cat((cond_embeds, tokens_embeds), dim=1)
             else:
                 inputs_embeds = tokens_embeds
+            
+            print(f"[DEBUG] inputs_embeds shape: {inputs_embeds.shape}")
 
             # constraint function
             tokenizer = None
@@ -322,7 +248,7 @@ class LMM(nn.Module):
                 def prefix_allowed_tokens_fn(batch_id, input_ids):
                     candidates = list(range(3, self.vocab_size))
                     # BOS is already provided as the first input token 
-                    if input_ids.shape[0] % 10 == 1:
+                    if input_ids.shape[-1] % 10 == 1:
                         candidates.append(self.opt.eos_token_id) # EOS is only allowed at 1 + 10 * N position
                     return candidates
             

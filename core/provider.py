@@ -52,7 +52,7 @@ class ShotTrajDataset(Dataset):
         
         def filter_dataset(basedir):
             try:
-                if os.path.exists(basedir+'_depth.npy') and os.path.exists(basedir+'_caption.json') and os.path.exists(basedir+'_intrinsics.txt') and os.path.exists(basedir+'_rgb.png') and os.path.exists(basedir+'_traj.txt') and os.path.exists(basedir+'_transforms_cleaning.json'):
+                if os.path.exists(basedir+'_caption.json') and os.path.exists(basedir+'_intrinsics.txt') and os.path.exists(basedir+'_rgb.png') and os.path.exists(basedir+'_traj.txt') and os.path.exists(basedir+'_transforms_cleaning.json'):
                     return True
                 else:
                     return False
@@ -215,36 +215,7 @@ class ShotTrajDataset(Dataset):
                 return image_tensor
 
             rgb = standard_image(image_path, target_height=self.opt.target_height, target_width=self.opt.target_width)
-            
-            depth_path = basedir + '_depth.npy'
-            
-            def standard_depth(depth_path, target_height=512, target_width=512):
-                depth_image = np.load(depth_path).astype(np.float32)  # [H, W]
-                depth_tensor = torch.from_numpy(depth_image).unsqueeze(0).float()
-                height, width = depth_tensor.shape[1], depth_tensor.shape[2]
 
-                if height > target_height:
-                    start_y = (height - target_height) // 2
-                    depth_tensor = depth_tensor[:, start_y:start_y + target_height, :]
-
-                if width > target_width:
-                    start_x = (width - target_width) // 2
-                    depth_tensor = depth_tensor[:, :, start_x:start_x + target_width]
-
-                if depth_tensor.shape[1] < target_height or depth_tensor.shape[2] < target_width:
-                    padded_depth = torch.zeros((1, target_height, target_width), dtype=torch.float32)
-                    
-                    top_padding = (target_height - depth_tensor.shape[1]) // 2
-                    bottom_padding = target_height - depth_tensor.shape[1] - top_padding
-                    left_padding = (target_width - depth_tensor.shape[2]) // 2
-                    right_padding = target_width - depth_tensor.shape[2] - left_padding
-
-                    padded_depth[:, top_padding:top_padding + depth_tensor.shape[1], left_padding:left_padding + depth_tensor.shape[2]] = depth_tensor
-                    depth_tensor = padded_depth
-
-                return depth_tensor
-        
-            depth = standard_depth(depth_path, target_height=self.opt.target_height, target_width=self.opt.target_width)
         except Exception as e:
             print(f"Failed to fetch data of Path: {basedir}. Error: {e}")
             idx = np.random.randint(0, len(self.items))
@@ -253,7 +224,6 @@ class ShotTrajDataset(Dataset):
         results['coords'] = coords
         results['text'] = text
         results['rgb'] = rgb
-        results['depth'] = depth
         results['path'] = basedir
         results['len'] = coords.shape[0]
         return results
@@ -261,12 +231,20 @@ class ShotTrajDataset(Dataset):
 def collate_fn(batch, opt: Options):
     texts = [item['text'] for item in batch]
     rgb_images = [item['rgb'] for item in batch]
-    depths = [item['depth'] for item in batch]
     paths = [item['path'] for item in batch]
 
     max_len = max([item['len'] for item in batch])
     max_len = min(max_len, opt.max_seq_length)
-    num_cond_tokens = opt.num_cond_tokens
+    
+    # 动态计算条件token数量
+    if opt.cond_mode == 'text':
+        num_cond_tokens = 77  # CLIP文本编码器输出长度
+    elif opt.cond_mode == 'image':
+        num_cond_tokens = 257  # CLIP视觉编码器输出长度
+    elif opt.cond_mode == 'image+text':
+        num_cond_tokens = 77 + 257  # 文本 + 图像
+    else:  # none
+        num_cond_tokens = 0
 
     tokens = []
     labels = []
@@ -336,7 +314,6 @@ def collate_fn(batch, opt: Options):
 
     results = {}
     
-    results['depth'] = torch.from_numpy(np.stack(depths, axis=0)).float()
     results['rgb'] = torch.from_numpy(np.stack(rgb_images, axis=0)).float()
     results['text'] = [item['text'] for item in batch]
     results['num_tokens'] = torch.from_numpy(np.stack(num_tokens, axis=0)).long()

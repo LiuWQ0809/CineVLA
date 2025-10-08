@@ -14,7 +14,7 @@ class Options:
 
     ### lmm
     # freeze encoder
-    freeze_encoder: bool = None
+    freeze_encoder: bool = False
     # max sequence length (excluding BOS, EOS, and COND)
     max_seq_length: int = 10240
     # hidden size
@@ -26,7 +26,7 @@ class Options:
     # num head
     num_heads: int = 16
     # conditions
-    cond_mode: Literal['none', 'text', 'image', 'image+depth', 'image+text', 'depth+image+text'] = 'text'
+    cond_mode: Literal['none', 'text', 'image', 'image+text'] = 'text'
     # length of condition tokens
     num_cond_tokens: int = 77
     # text 77, image 257
@@ -55,7 +55,9 @@ class Options:
     # scale aug
     use_scale_aug: bool = True
     # dataset path
-    path: str = "DataDoP/train"
+    path: str = "data"
+    # train split file
+    train_split_file: Optional[str] = None
     
     ### training
     # workspace
