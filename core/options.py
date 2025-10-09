@@ -56,8 +56,10 @@ class Options:
     use_scale_aug: bool = True
     # dataset path
     path: str = "data"
-    # train split file
+    # train split file (deprecated, use train_valid_txt instead)
     train_split_file: Optional[str] = None
+    # train valid data list file
+    train_valid_txt: str = "data/train_valid.txt"
     
     ### training
     # workspace

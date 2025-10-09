@@ -30,8 +30,9 @@ class ShotTrajDataset(Dataset):
         
         basedirs = []
         
-        valid_txt = "DataDoP/train_valid.txt"
-        with open(valid_txt, 'r') as f:
+        # 使用配置参数中的 train_valid_txt 路径
+        train_valid_txt = opt.train_valid_txt
+        with open(train_valid_txt, 'r') as f:
             valid_list = f.readlines()
         valid_list = [x.strip() for x in valid_list]
 

@@ -13,7 +13,7 @@ conda activate cinevla
 python main.py ArAE \
     --cond_mode image+text \
     --path data \
-    --train_split_file data/train_valid.txt \
+    --train_valid_txt data/train_valid.txt \
     --workspace checkpoints/cinevla \
     --batch_size 4 \
     --num_epochs 50 \
